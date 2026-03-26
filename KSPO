@@ -1,0 +1,243 @@
+"""
+KSPO 대기열 우회 자동화 도구
+NetFunnel 대기열을 우회하여 즉시 접수 페이지로 이동합니다.
+
+사용법:
+  python kspo_bypass.py
+
+필요 패키지:
+  pip install selenium webdriver-manager
+"""
+
+import time
+import sys
+import threading
+from selenium import webdriver
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from webdriver_manager.chrome import ChromeDriverManager
+
+
+# ─── 설정 ────────────────────────────────────────────────
+TARGET_URL = "https://sqms.kspo.or.kr/applyIndex.kspo#"
+APPLY_PAGE = "/apply/applyWrReq.kspo"          # 접수 신청 페이지
+PRE_APPLY_PAGE = "/apply/applyWrPreReq.kspo"   # 사전 입력 페이지
+
+
+def create_driver():
+    """Chrome 드라이버를 생성합니다."""
+    options = Options()
+    # 자동화 감지 방지
+    options.add_argument("--disable-blink-features=AutomationControlled")
+    options.add_experimental_option("excludeSwitches", ["enable-automation"])
+    options.add_experimental_option("useAutomationExtension", False)
+    # 기타 옵션
+    options.add_argument("--start-maximized")
+    options.add_argument("--disable-popup-blocking")
+
+    service = Service(ChromeDriverManager().install())
+    driver = webdriver.Chrome(service=service, options=options)
+
+    # navigator.webdriver 속성 제거 (자동화 감지 방지)
+    driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
+        "source": """
+            Object.defineProperty(navigator, 'webdriver', {
+                get: () => undefined
+            });
+        """
+    })
+
+    return driver
+
+
+def inject_bypass_script(driver):
+    """NetFunnel 대기열을 우회하는 스크립트를 주입합니다."""
+
+    # 방법 1: NetFunnel_Action 함수를 무력화 (콜백 즉시 실행)
+    bypass_js = """
+    // NetFunnel 대기열 우회
+    if (typeof NetFunnel_Action !== 'undefined') {
+        console.log('[BYPASS] NetFunnel_Action 함수 무력화 중...');
+        NetFunnel_Action = function(options, callback) {
+            console.log('[BYPASS] 대기열 우회 - 콜백 즉시 실행');
+            if (typeof callback === 'function') {
+                callback();
+            } else if (typeof options === 'function') {
+                options();
+            }
+        };
+        console.log('[BYPASS] NetFunnel_Action 무력화 완료');
+        return 'NetFunnel_Action overridden';
+    } else {
+        console.log('[BYPASS] NetFunnel_Action 아직 로드되지 않음');
+        return 'NetFunnel_Action not yet loaded';
+    }
+    """
+    result = driver.execute_script(bypass_js)
+    return result
+
+
+def wait_and_bypass(driver):
+    """
+    페이지 로드 후 NetFunnel을 우회합니다.
+    여러 시도를 통해 확실하게 우회합니다.
+    """
+    print("[*] NetFunnel 우회 시도 중...")
+
+    # 최대 30초 대기하며 NetFunnel이 로드될 때까지 반복 시도
+    for attempt in range(30):
+        try:
+            result = inject_bypass_script(driver)
+            print(f"    시도 {attempt + 1}: {result}")
+            if "overridden" in str(result):
+                print("[✓] NetFunnel_Action 무력화 성공!")
+                return True
+        except Exception as e:
+            pass
+        time.sleep(1)
+
+    print("[!] NetFunnel_Action 무력화 실패 - 수동 우회 시도...")
+    return False
+
+
+def direct_navigate(driver, page="apply"):
+    """대기열을 건너뛰고 직접 페이지로 이동합니다."""
+    try:
+        if page == "apply":
+            print("[*] 접수 신청 페이지로 직접 이동 시도...")
+            driver.execute_script(f'fn_pageUrl("{APPLY_PAGE}", "A03_B01_C02");')
+        elif page == "pre":
+            print("[*] 사전 입력 페이지로 직접 이동 시도...")
+            driver.execute_script(f'fn_pageUrl("{PRE_APPLY_PAGE}", "A03_B01_C03");')
+        print("[✓] 페이지 이동 성공!")
+        return True
+    except Exception as e:
+        print(f"[✗] 직접 이동 실패: {e}")
+        return False
+
+
+def close_netfunnel_popup(driver):
+    """NetFunnel 대기열 팝업이 있으면 닫습니다."""
+    try:
+        driver.execute_script("""
+            // NetFunnel 팝업/iframe 제거
+            var popups = document.querySelectorAll('[id*="NetFunnel"], [class*="netfunnel"], [id*="netfunnel"]');
+            popups.forEach(function(el) { el.remove(); });
+
+            // 오버레이 제거
+            var overlays = document.querySelectorAll('.dimmed, .overlay, [id*="dim"], [style*="z-index: 9999"]');
+            overlays.forEach(function(el) { el.remove(); });
+
+            // body overflow 복원
+            document.body.style.overflow = 'auto';
+        """)
+        print("[✓] NetFunnel 팝업 제거 완료")
+    except Exception:
+        pass
+
+
+def monitor_and_bypass(driver):
+    """
+    지속적으로 NetFunnel 팝업을 감시하고 우회합니다.
+    백그라운드 스레드로 실행됩니다.
+    """
+    while True:
+        try:
+            inject_bypass_script(driver)
+            close_netfunnel_popup(driver)
+        except Exception:
+            pass
+        time.sleep(2)
+
+
+def main():
+    print("=" * 60)
+    print("  KSPO 대기열 우회 도구 (NetFunnel Bypass)")
+    print("=" * 60)
+    print()
+
+    # 1. 브라우저 시작
+    print("[1] Chrome 브라우저 시작 중...")
+    driver = create_driver()
+
+    try:
+        # 2. 사이트 접속
+        print(f"[2] 사이트 접속 중: {TARGET_URL}")
+        driver.get(TARGET_URL)
+
+        # 3. 페이지 로드 대기
+        print("[3] 페이지 로드 대기 중...")
+        WebDriverWait(driver, 15).until(
+            lambda d: d.execute_script("return document.readyState") == "complete"
+        )
+        time.sleep(2)
+
+        # 4. NetFunnel 우회
+        print("[4] NetFunnel 대기열 우회 중...")
+        bypassed = wait_and_bypass(driver)
+
+        # 5. 팝업 제거
+        close_netfunnel_popup(driver)
+
+        # 6. 백그라운드 감시 스레드 시작
+        monitor_thread = threading.Thread(target=monitor_and_bypass, args=(driver,), daemon=True)
+        monitor_thread.start()
+        print("[5] 백그라운드 감시 스레드 시작됨")
+
+        # 7. 사용자에게 안내
+        print()
+        print("=" * 60)
+        print("  우회 완료! 브라우저에서 작업하세요.")
+        print("=" * 60)
+        print()
+        print("  사용 가능한 명령:")
+        print("    1 : 접수 신청 페이지로 이동")
+        print("    2 : 사전 입력 페이지로 이동")
+        print("    3 : NetFunnel 재우회 시도")
+        print("    4 : 팝업/오버레이 제거")
+        print("    5 : 현재 페이지 새로고침 후 우회")
+        print("    q : 종료")
+        print()
+
+        while True:
+            try:
+                cmd = input("명령 입력 > ").strip()
+            except (EOFError, KeyboardInterrupt):
+                break
+
+            if cmd == "1":
+                direct_navigate(driver, "apply")
+            elif cmd == "2":
+                direct_navigate(driver, "pre")
+            elif cmd == "3":
+                wait_and_bypass(driver)
+            elif cmd == "4":
+                close_netfunnel_popup(driver)
+            elif cmd == "5":
+                print("[*] 페이지 새로고침 중...")
+                driver.refresh()
+                time.sleep(3)
+                wait_and_bypass(driver)
+                close_netfunnel_popup(driver)
+            elif cmd.lower() == "q":
+                print("[*] 종료 중...")
+                break
+            else:
+                print("  알 수 없는 명령입니다. 1~5 또는 q를 입력하세요.")
+
+    except Exception as e:
+        print(f"\n[오류] {e}")
+    finally:
+        try:
+            driver.quit()
+        except Exception:
+            pass
+
+    print("[완료] 프로그램이 종료되었습니다.")
+
+
+if __name__ == "__main__":
+    main()
